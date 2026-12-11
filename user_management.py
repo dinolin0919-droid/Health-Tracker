@@ -21,7 +21,6 @@ ACTIVITY_LEVELS = {          # 日常活動量 → 活動係數（算 TDEE 用�
     4: ("高度（重體力工作）", 1.725),
 }
 SEXES = ("男", "女")
-THEME_KEYS = ("fresh", "warm", "dark", "cute")
 MEAL_NAMES = ("早餐", "午餐", "晚餐", "點心")
 MEAL_LEVELS = ("沒吃", "少", "普通", "多", "大餐")   # 快速記錄用，熱量換算在 B 模組
 PBKDF2_ROUNDS = 200_000
@@ -76,7 +75,6 @@ class UserProfile:
     activity_level: int = 1       # 1～4，見 ACTIVITY_LEVELS
     goal_weight_kg: float | None = None
     registered_at: str = field(default_factory=_now)
-    theme: str = "fresh"          # app 的外觀：fresh / warm / dark / cute（見 themes.py）
     plan: dict | None = None      # 目標規劃：{"target", "start", "end", "intake", "recorded", "exercise", "meals"}
 
     @classmethod
@@ -109,8 +107,6 @@ class UserProfile:
                 raise ValidationError("計畫格式不對")
             _check_range("計畫目標體重", self.plan["target"], 25, 300)
             _check_date("計畫結束日", self.plan["end"])
-        if self.theme not in THEME_KEYS:
-            raise ValidationError(f"外觀要是 {'、'.join(THEME_KEYS)} 其中之一")
         self.display_name = (self.display_name or self.username).strip()[:30]
         return self
 
@@ -306,10 +302,6 @@ class UserManager:
         self.cache = cache
         self._cache: dict = {}
 
-    @property
-    def is_cloud(self) -> bool:
-        return isinstance(self.storage, SupabaseStorage)
-
     # ── 讀寫（經過快取）──
     def _get(self, key):
         if self.cache and key in self._cache:
@@ -379,20 +371,11 @@ class UserManager:
             raise UserNotFoundError(f"找不到帳號「{username}」")
         if not _verify_password(password or "", acc["salt"], acc["password_hash"]):
             raise AuthError("密碼錯誤")
-        return self.get_profile(name)
-
-    def change_password(self, username: str, old: str, new: str):
-        acc = self._account(username)
-        if not acc:
-            raise UserNotFoundError(f"找不到帳號「{username}」")
-        if not _verify_password(old, acc["salt"], acc["password_hash"]):
-            raise AuthError("舊密碼錯誤")
-        if len(new) < 4:
-            raise ValidationError("密碼至少 4 個字")
-        acc["salt"], acc["password_hash"] = _hash_password(new)
-        self._put(f"account:{username.strip()}", acc)
+        doc = self._load(name)
+        return UserProfile.from_dict(doc["profile"])
 
     def delete_user(self, username: str, password: str):
+        """刪除帳號和所有紀錄（要密碼確認，刪了就救不回來）"""
         acc = self._account(username)
         if not acc:
             raise UserNotFoundError(f"找不到帳號「{username}」")
