@@ -1,29 +1,4 @@
-"""
-C｜Prediction models 體重預測
-
-三個模型，同一個介面：給「起始體重」和「每天的攝取、運動」，回傳每天的預測體重。
-
-  1. Wishnofsky（1958）靜態模型：7700 大卡 ≈ 1 公斤，消耗固定在起始值
-         W(t) = W0 + Σ(EI − EE0) / 7700
-  2. Antonetti 型（1973）動態能量平衡：消耗隨體重線性變小
-         dW/dt = (EI − EE(W)) / 7700，EE(W) = PAL × (10W + 6.25H − 5A + s) + 運動
-         EI 固定時的解：W(t) = −β/α + (W0 + β/α)·e^{αt}
-  3. Hall（2011）簡化版：脂肪、瘦體組織兩個部分，加上食物產熱與代謝適應
-         dF/dt = (1−p)·G / ρF，dL/dt = p·G / ρL，p = C / (C + F)（Forbes 分配）
-     參數來自 Hall et al., Lancet 2011;378:826–37。完整版還有肝醣、細胞外水分，這裡省略。
-
-────────────────────────────────────────
-給其他組員的用法
-────────────────────────────────────────
-    from prediction_models import MODELS, Body, forecast, hindcast
-
-    body = Body(sex="女", age=26, height_cm=175, pal=1.375)
-    w = MODELS["hall"](60.0, intakes=[1600] * 84, exercises=[150] * 84, body=body)
-    w[0] = 起始體重，w[84] = 84 天後
-
-    forecast(um, "test", days=84)        # 從最新體重往後預測（E 組畫圖用）
-    hindcast(um, "demo", start, end)     # 用過去實際吃的去「重演」，跟真實體重比（D 組用）
-"""
+"""C｜三模型體重預測：Wishnofsky (1958)、Antonetti 型 (1973)、簡化 Hall (2011)。"""
 
 from __future__ import annotations
 
@@ -43,7 +18,6 @@ MODEL_NAMES = {
     "antonetti": "Antonetti 動態模型",
     "hall": "Hall 生理模型（簡化）",
 }
-
 
 @dataclass
 class Body:
@@ -65,15 +39,13 @@ class Body:
         bf = 1.2 * bmi + 0.23 * self.age - 10.8 * (self.sex == "男") - 5.4
         return min(0.6, max(0.05, bf / 100))
 
-
-def _check(intakes, exercises):
+def _check(intakes, exercises): # 確保三個模型的輸入格式一致
     exercises = list(exercises) if exercises is not None else [0.0] * len(intakes)
     if len(exercises) != len(intakes):
         raise ValueError("intakes 和 exercises 的天數要一樣")
-    return list(intakes), exercises
+    return list(intakes), exercises  
 
-
-# ───────────────────────── 1. Wishnofsky ─────────────────────────
+# 1. Wishnofsky
 def wishnofsky(w0: float, intakes, exercises=None, body: Body = None) -> list[float]:
     intakes, exercises = _check(intakes, exercises)
     ee0 = body.tdee(w0)                      # 消耗固定在起始值，不會因為變瘦而減少
@@ -83,8 +55,7 @@ def wishnofsky(w0: float, intakes, exercises=None, body: Body = None) -> list[fl
         out.append(w)
     return out
 
-
-# ───────────────────────── 2. Antonetti 型 ─────────────────────────
+# 2. Antonetti
 def antonetti(w0: float, intakes, exercises=None, body: Body = None) -> list[float]:
     """dW/dt = αW + β，每天用解析解前進一天（攝取每天不同也可以）"""
     intakes, exercises = _check(intakes, exercises)
@@ -97,15 +68,10 @@ def antonetti(w0: float, intakes, exercises=None, body: Body = None) -> list[flo
         out.append(w)
     return out
 
-
-# ───────────────────────── 3. Hall 簡化版 ─────────────────────────
+# 3. Hall
 def hall(w0: float, intakes, exercises=None, body: Body = None,
          fat0: float | None = None, return_parts: bool = False):
-    """脂肪 F、瘦體組織 L 兩個部分，每天前進一步。
-
-    假設起始時是「維持體重」的狀態：當時的攝取 EI0 = 公式算的每日消耗。
-    消耗 EE = K + γF·F + γL·L + δ·W + β_TEF·EI + β_AT·(EI − EI0) + 運動 + 合成組織的成本
-    """
+    """簡化 Hall 模型：脂肪、瘦體組織、食物產熱與代謝適應。"""
     intakes, exercises = _check(intakes, exercises)
     F = fat0 if fat0 is not None else w0 * body.fat_fraction(w0)
     L = w0 - F
@@ -127,13 +93,10 @@ def hall(w0: float, intakes, exercises=None, body: Body = None,
         parts.append((F, L))
     return (out, parts) if return_parts else out
 
-
 MODELS = {"wishnofsky": wishnofsky, "antonetti": antonetti, "hall": hall}
-
 
 def predict_all(w0, intakes, exercises, body) -> dict[str, list[float]]:
     return {name: f(w0, intakes, exercises, body) for name, f in MODELS.items()}
-
 
 def days_to_reach(weights: list[float], target: float) -> int | None:
     """第幾天會到 target（往下或往上都可以）；到不了回傳 None"""
@@ -143,12 +106,10 @@ def days_to_reach(weights: list[float], target: float) -> int | None:
             return i
     return None
 
-
-# ───────────────────────── 接上 A、B 的資料 ─────────────────────────
+# 接上 A、B 的資料
 def body_of(um, username: str) -> Body:
     p = um.get_profile(username)
     return Body(p.sex, p.age, p.height_cm, p.activity_factor)
-
 
 def recent_averages(rows: list[dict], days: int = 14) -> tuple[float | None, float]:
     """最近 days 天、可用日子的平均（校正後攝取, 運動）"""
@@ -159,16 +120,9 @@ def recent_averages(rows: list[dict], days: int = 14) -> tuple[float | None, flo
     ex = sum(r["exercise_kcal"] or 0 for r in use) / len(use)
     return ei, ex
 
-
 def forecast(um, username: str, days: int = 84, intake: float | None = None,
              exercise: float | None = None) -> dict:
-    """從最新的體重（7 天平均）往後預測 days 天。
-
-    intake、exercise 不給的話，用最近 14 天的平均（校正後攝取）；
-    都沒有飲食紀錄時，用公式的每日消耗（＝維持體重）。
-    回傳 {"start": 日期, "w0": 起始體重, "intake": ..., "exercise": ..., "dates": [...],
-          "wishnofsky": [...], "antonetti": [...], "hall": [...]}
-    """
+    """從最新體重預測未來；未指定熱量時使用近期平均。"""
     from data_processing import build_dataset
     rows = build_dataset(um, username)
     body = body_of(um, username)
@@ -184,15 +138,10 @@ def forecast(um, username: str, days: int = 84, intake: float | None = None,
                dates=[(start + timedelta(days=i)).isoformat() for i in range(days + 1)])
     return res
 
-
 def hindcast(um, username: str, start: str, end: str) -> dict:
-    """用 start～end 實際「校正後攝取」和運動去重演，跟量到的體重比。
-
-    沒記飲食的日子用期間平均補上。起點用 start 那天的 7 天平均體重。
-    回傳 {"dates", "actual"(量到的，沒量是 None), "smooth", 各模型預測, "mae"{模型: 平均絕對誤差}}
-    """
+    """以歷史飲食與運動重演體重，並計算 MAE。"""
     from data_processing import build_dataset
-    rows = [r for r in build_dataset(um, username, start=start, end=end)]
+    rows = list(build_dataset(um, username, start=start, end=end))
     if len(rows) < 2:
         raise ValueError("這段期間的資料太少")
     by_date = {r["date"]: r for r in rows}
@@ -203,12 +152,10 @@ def hindcast(um, username: str, start: str, end: str) -> dict:
         raise ValueError("這段期間沒有飲食紀錄")
     fill = sum(known) / len(known)
 
-    def ei_of(d):
-        r = by_date.get(d)
-        return r["intake_corrected"] if r and r["usable"] and r["intake_corrected"] is not None else fill
-
-    intakes = [ei_of(d) for d in dates[:-1]]
-    exercises = [(by_date.get(d) or {}).get("exercise_kcal") or 0 for d in dates[:-1]]
+    period = [by_date.get(d) or {} for d in dates[:-1]]
+    intakes = [r["intake_corrected"] if r and r["usable"] and r["intake_corrected"] is not None
+               else fill for r in period]
+    exercises = [r.get("exercise_kcal") or 0 for r in period]
     first = by_date.get(start) or rows[0]
     w0 = first["weight_smooth"] or first["weight_clean"]
     if w0 is None:
