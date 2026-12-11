@@ -75,7 +75,6 @@ class UserProfile:
     activity_level: int = 1       # 1～4，見 ACTIVITY_LEVELS
     goal_weight_kg: float | None = None
     registered_at: str = field(default_factory=_now)
-    plan: dict | None = None      # 目標規劃：{"target", "start", "end", "intake", "recorded", "exercise", "meals"}
 
     @classmethod
     def from_dict(cls, d: dict) -> "UserProfile":
@@ -102,11 +101,6 @@ class UserProfile:
         self.goal_weight_kg = _check_range("目標體重", self.goal_weight_kg, 25, 300, allow_none=True)
         if self.activity_level not in ACTIVITY_LEVELS:
             raise ValidationError("活動量要是 1～4")
-        if self.plan is not None:
-            if not isinstance(self.plan, dict) or not {"target", "end", "intake"} <= set(self.plan):
-                raise ValidationError("計畫格式不對")
-            _check_range("計畫目標體重", self.plan["target"], 25, 300)
-            _check_date("計畫結束日", self.plan["end"])
         self.display_name = (self.display_name or self.username).strip()[:30]
         return self
 
@@ -187,7 +181,7 @@ class StorageError(UserError):
     pass
 
 class LocalStorage:
-    DIRS = {"account": "accounts", "user": "users", "truth": "truth"}
+    DIRS = {"account": "accounts", "user": "users"}
 
     def __init__(self, root: str):
         self.root = root
@@ -219,16 +213,6 @@ class LocalStorage:
         path = self._path(key)
         if os.path.exists(path):
             os.remove(path)
-
-    def keys(self, prefix: str) -> list[str]:
-        ns = prefix.rstrip(":")
-        if ns == "custom":
-            return sorted("custom:" + f[7:-5] for f in os.listdir(self.root)
-                          if f.startswith("custom_") and f.endswith(".json"))
-        folder = os.path.join(self.root, self.DIRS.get(ns, ns))
-        if not os.path.isdir(folder):
-            return []
-        return sorted(f"{ns}:{f[:-5]}" for f in os.listdir(folder) if f.endswith(".json"))
 
 class SupabaseStorage:
 
@@ -262,10 +246,6 @@ class SupabaseStorage:
 
     def delete(self, key: str):
         self._call("DELETE", params={"key": f"eq.{key}"})
-
-    def keys(self, prefix: str) -> list[str]:
-        rows = self._call("GET", params={"key": f"like.{prefix}*", "select": "key"}).json()
-        return sorted(r["key"] for r in rows)
 
 def cloud_storage_from_secrets(folder: str | None = None) -> "SupabaseStorage":
     url, key = os.environ.get("SUPABASE_URL"), os.environ.get("SUPABASE_KEY")
@@ -382,7 +362,6 @@ class UserManager:
         if not _verify_password(password or "", acc["salt"], acc["password_hash"]):
             raise AuthError("密碼錯誤")
         self._delete(f"user:{acc['user_id']}")
-        self._delete(f"truth:{username.strip()}")
         self._delete(f"account:{username.strip()}")
 
     # ── 個人資料 ──
@@ -437,21 +416,18 @@ class UserManager:
         return ws[-1][1] if ws else self.get_profile(username).initial_weight_kg
 
     # ── 從健康 app 匯入（搭配 B 的 read_health.load_health）──
-    def import_health_data(self, username: str, health: dict, fill_profile: bool = True) -> dict:
-        changed = []
+    def import_health_data(self, username: str, health: dict) -> dict:
         hp = health.get("profile") or {}
-        if fill_profile:
-            prof = self.get_profile(username)
-            updates = {}
-            if hp.get("sex") in SEXES and hp["sex"] != prof.sex:
-                updates["sex"] = hp["sex"]
-            if hp.get("birth") and hp["birth"] != prof.birth_date:
-                updates["birth_date"] = hp["birth"]
-            if hp.get("height") and abs(hp["height"] - prof.height_cm) >= 0.5:
-                updates["height_cm"] = hp["height"]
-            if updates:
-                self.update_profile(username, **updates)
-                changed = list(updates)
+        prof = self.get_profile(username)
+        updates = {}                                  # 個人資料只補跟現在不同的
+        if hp.get("sex") in SEXES and hp["sex"] != prof.sex:
+            updates["sex"] = hp["sex"]
+        if hp.get("birth") and hp["birth"] != prof.birth_date:
+            updates["birth_date"] = hp["birth"]
+        if hp.get("height") and abs(hp["height"] - prof.height_cm) >= 0.5:
+            updates["height_cm"] = hp["height"]
+        if updates:
+            self.update_profile(username, **updates)
         by_day: dict[str, DailyRecord] = {}
         def rec(d):
             return by_day.setdefault(d, DailyRecord(d, source="health_app"))
@@ -471,4 +447,4 @@ class UserManager:
             old = doc["records"].get(d)
             doc["records"][d] = (r.merged_with(DailyRecord.from_dict(old)) if old else r).to_dict()
         self._save(username, doc)
-        return {"days": len(by_day) - len(skipped), "profile_updated": changed, "skipped": skipped}
+        return {"days": len(by_day) - len(skipped), "profile_updated": list(updates), "skipped": skipped}
