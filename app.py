@@ -31,12 +31,6 @@ except Exception:
 um = UserManager(os.environ.get("KCAL_DATA_DIR"), cache=True)
 
 
-def done(msg):
-    """先把訊息存起來再重新整理，重新整理後由 main() 顯示"""
-    st.session_state["msg"] = msg
-    st.rerun()
-
-
 # ────────── 1. 登入與註冊 ──────────
 def login_page():
     st.title("⚖️ 熱量帳本")
@@ -103,7 +97,7 @@ def today_tab(user):
         w = st.number_input("今天體重 (kg)", 25.0, 300.0, float(rec.weight_kg or w_now), 0.1)
         if st.form_submit_button("儲存體重", type="primary"):
             um.save_record(user, DailyRecord(today, weight_kg=w))
-            done(f"已記錄 {w} kg")
+            st.rerun()
 
     # ── 區塊三：記錄三餐（快速五段 + 詳細與自訂） ──
     st.subheader("2. 三餐飲食")
@@ -120,11 +114,11 @@ def today_tab(user):
         btn_copy = col_copy.form_submit_button("跟上次一樣")
     if btn_save:
         dp.update_day(um, user, today, set_meals=choice)
-        done("三餐已儲存")
+        st.rerun()
     if btn_copy:
         try:
-            copied = dp.copy_day(um, user, today)       # 複製最近一天有記三餐的紀錄
-            done(f"已複製 {copied.note.split('同 ')[-1]} 的飲食")
+            dp.copy_day(um, user, today)       # 複製最近一天有記三餐的紀錄
+            st.rerun()
         except ValueError as e:
             st.warning(str(e))
 
@@ -137,7 +131,7 @@ def today_tab(user):
             qty = st.number_input("份數", 0.5, 20.0, 1.0, 0.5)
             if st.form_submit_button("加入清單食物"):
                 dp.update_day(um, user, today, add_foods={food_name: qty})
-                done(f"已加入 {food_name} {qty:g} 份")
+                st.rerun()
         st.divider()
         with st.form("custom_food_form"):
             st.write("**方式二：自訂食物（清單裡找不到時用）**")
@@ -148,7 +142,7 @@ def today_tab(user):
                 if new_name:
                     dp.add_custom_food(um, new_name, new_kcal)
                     dp.update_day(um, user, today, add_foods={new_name: new_qty})
-                    done(f"已新增並加入 {new_name}")
+                    st.rerun()
                 else:
                     st.warning("請先輸入食物名稱")
 
@@ -165,7 +159,7 @@ def today_tab(user):
                 dp.update_day(um, user, today, remove=["快走"])
             if mins > 0:
                 dp.update_day(um, user, today, add_exercises={"快走": mins})
-            done(f"今天運動量：{ex_level}")
+            st.rerun()
     with st.expander("➕ 詳細選擇運動項目與時間"):
         with st.form("detail_exercise_form"):
             ex_name = st.selectbox("運動項目", list(mets))
@@ -173,7 +167,7 @@ def today_tab(user):
             st.caption(f"預估消耗約 {dp.exercise_kcal(mets[ex_name], w_now, ex_mins):.0f} 大卡")
             if st.form_submit_button("加入這項運動"):
                 dp.update_day(um, user, today, add_exercises={ex_name: ex_mins})
-                done(f"已加入 {ex_name} {ex_mins} 分鐘")
+                st.rerun()
 
     # ── 區塊五：今天已記錄的明細（方便確認或刪除） ──
     items = ([(n, f"🍽️ {n} {v:g} 份") for n, v in rec.foods.items()]
@@ -186,13 +180,12 @@ def today_tab(user):
         pick = st.selectbox("想刪除哪一項？", list(labels_map), label_visibility="collapsed")
         if st.button("刪除選取項目"):
             dp.update_day(um, user, today, remove=[labels_map[pick]])
-            done(f"已刪除 {pick}")
+            st.rerun()
 
 
 # ────────── 3. 趨勢與預測 ──────────
 def trend_tab(user):
-    weeks = st.radio("預測幾週後", [4, 8, 12], index=1, horizontal=True)
-    fc = ad.weighted_forecast(um, user, days=weeks * 7)
+    fc = ad.weighted_forecast(um, user, days=90)   # 直接固定預測 3 個月（90 天）
 
     # 整理成 DataFrame，用 Altair 畫圖（Y 軸不從 0 開始，才看得出體重變化）
     chart_df = pd.DataFrame({
@@ -205,24 +198,30 @@ def trend_tab(user):
 
     st.altair_chart(alt.Chart(chart_df).mark_line().encode(
         x="日期:T", y=alt.Y("體重:Q", scale=alt.Scale(zero=False), title="kg"), color="模型:N"))
-    st.caption(f"目前體重 {fc['w0']:.1f} kg，預估 {weeks} 週後為 **{fc['weighted'][-1]:.1f} kg**。")
+    st.caption(f"目前體重 {fc['w0']:.1f} kg，預估 3 個月後為 **{fc['weighted'][-1]:.1f} kg**。")
 
 
 # ────────── 4. 目標規劃 ──────────
-def plan_tab(user):
+def plan_tab(user, rows):
     w_now = um.latest_weight(user)
+    avg_ex = pm.recent_averages(rows)[1] or 0   # 最近 14 天平均每天運動消耗（大卡）
     target = st.number_input("目標體重 (kg)", 30.0, 200.0, float(round(w_now - 3, 1)), 0.5)
     weeks = st.number_input("預計幾週達成", 1, 52, 12, 1)
-    walk = st.slider("每天快走（分鐘）", 0, 90, 30, 10)
-    ex_kcal = dp.exercise_kcal(dp.EXERCISE_MET["快走"], w_now, walk)
+
+    mult = st.select_slider(
+        "每天運動量（相對於過去平均）",
+        options=[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0],
+        value=1.0,
+        format_func=lambda m: "過去平均量 (1x)" if m == 1 else f"{m:g}x",
+    )
+    ex_kcal = avg_ex * mult
+    st.caption(f"過去平均每天運動 {avg_ex:,.0f} 大卡 × {mult:g} ＝ **每天 {ex_kcal:,.0f} 大卡**")
 
     try:
         p = ad.plan_for_goal(um, user, target, int(weeks) * 7, ex_kcal)
         c1, c2 = st.columns(2)
         c1.metric("建議每日攝取", f"{p['intake']:,.0f} 大卡")
         c2.metric("預計每週變化", f"{p['weekly']:+.2f} kg")
-        for msg in p["warnings"]:
-            st.warning(msg)
     except ValueError as e:
         st.warning(str(e))
 
@@ -241,15 +240,13 @@ def health_import(user):
         f.write(up.getbuffer())
     try:
         with st.spinner("讀取中，檔案大的話要等一下…"):
-            res = um.import_health_data(user, load_health(f.name, days=None))
+            um.import_health_data(user, load_health(f.name, days=None))
     except Exception as e:
         st.error(f"匯入失敗：{e}")
         return
     finally:
         os.remove(f.name)
-    names = {"sex": "性別", "birth_date": "出生日期", "height_cm": "身高"}
-    updated = "、".join(names.get(k, k) for k in res["profile_updated"])
-    done(f"已匯入 {res['days']} 天" + (f"，更新個人資料：{updated}" if updated else ""))
+    st.rerun()
 
 
 # ────────── 6. 歷史紀錄與登出 ──────────
@@ -265,22 +262,6 @@ def records_tab(user, rows):
     with st.expander("從 iPhone 健康 app 匯入"):
         health_import(user)
 
-    with st.expander("刪除帳號"):
-        st.write("會刪除你的帳號和**所有紀錄**，刪了就救不回來。")
-        with st.form("delete_form"):
-            pw = st.text_input("輸入密碼確認", type="password")
-            sure = st.checkbox("我確定要刪除")
-            if st.form_submit_button("永久刪除"):
-                if not sure:
-                    st.warning("請先勾選「我確定要刪除」")
-                else:
-                    try:
-                        um.delete_user(user, pw)
-                        st.session_state.pop("user", None)
-                        done("帳號和所有資料都已刪除")
-                    except UserError as e:
-                        st.error(str(e))
-
     if st.button("登出"):
         st.session_state.pop("user", None)
         st.rerun()
@@ -288,8 +269,6 @@ def records_tab(user, rows):
 
 # ────────── 主程式 ──────────
 def main():
-    if msg := st.session_state.pop("msg", None):
-        st.success(msg)
     user = st.session_state.get("user")
     if not user or not um.exists(user):
         login_page()
@@ -305,7 +284,7 @@ def main():
     with t2:
         trend_tab(user)
     with t3:
-        plan_tab(user)
+        plan_tab(user, rows)
     with t4:
         records_tab(user, rows)
 
