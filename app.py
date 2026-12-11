@@ -1,4 +1,4 @@
-"""簡化版 app：給組員看懂架構用（完整版是 app.py）。執行：streamlit run app2.py"""
+"""熱量帳本（簡化版）：寫法比較精簡，方便組員看懂架構。執行：streamlit run 這個檔名.py"""
 import os
 import time
 from datetime import date
@@ -161,7 +161,32 @@ def plan_tab(user):
         st.warning(str(e))
 
 
-# ────────── 5. 歷史紀錄與登出 ──────────
+# ────────── 5. 匯入 iPhone 健康 app ──────────
+def health_import(user):
+    st.caption("健康 app → 右上角大頭貼 → 輸出所有健康資料，把得到的 export.zip（或解壓後的 輸出.xml）上傳。"
+               "建議上傳 zip，檔案比較小。")
+    up = st.file_uploader("選擇檔案", type=["zip", "xml"])
+    if up is None or not st.button("匯入"):
+        return
+    import tempfile
+    from read_health import load_health
+    suffix = ".zip" if up.name.lower().endswith(".zip") else ".xml"
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:   # 先存成暫存檔，讀完就刪
+        f.write(up.getbuffer())
+    try:
+        with st.spinner("讀取中，檔案大的話要等一下…"):
+            res = um.import_health_data(user, load_health(f.name, days=None))
+    except Exception as e:
+        st.error(f"匯入失敗：{e}")
+        return
+    finally:
+        os.remove(f.name)
+    names = {"sex": "性別", "birth_date": "出生日期", "height_cm": "身高"}
+    updated = "、".join(names.get(k, k) for k in res["profile_updated"])
+    done(f"已匯入 {res['days']} 天" + (f"，更新個人資料：{updated}" if updated else ""))
+
+
+# ────────── 6. 歷史紀錄與登出 ──────────
 def records_tab(user, rows):
     if rows:
         df = pd.DataFrame(rows)[["date", "weight_kg", "intake_kcal", "exercise_kcal", "tdee_formula", "balance_kcal"]]
@@ -170,6 +195,9 @@ def records_tab(user, rows):
         st.dataframe(df.iloc[::-1], hide_index=True)
     else:
         st.info("目前還沒有紀錄。")
+
+    with st.expander("從 iPhone 健康 app 匯入"):
+        health_import(user)
 
     if st.button("登出"):
         st.session_state.pop("user", None)
