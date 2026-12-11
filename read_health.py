@@ -5,7 +5,7 @@
 用法：python read_health.py                        # 自動找同資料夾的 export.zip / 輸出.xml（VS Code 按 ▷ 也行）
       python read_health.py export.zip --days 60   # 只看最近 60 天；--out health.json 另存 JSON
       在其他程式：from read_health import load_health; data = load_health("export.zip")
-會讀出：基本資料（年齡、性別、最新身高、體重）、每天的體重／活動熱量／靜態熱量／步數／飲食熱量、運動紀錄
+會讀出：基本資料（出生日期、性別、最新身高、體重）、每天的體重／活動熱量／靜態熱量／步數／飲食熱量
 """
 
 import argparse, json, os, unicodedata, zipfile
@@ -20,13 +20,6 @@ WANTED = {HEIGHT, WEIGHT, ACTIVE, STEPS, DIET, BASAL}
 DAILY = {ACTIVE: "active_kcal", STEPS: "steps", DIET: "diet_kcal", BASAL: "basal_kcal"}   # 每天加總的類型 → 輸出欄位
 EXPORT_NAMES = ("export.zip", "輸出.zip", "export.xml", "輸出.xml")
 
-# 健康 app 的運動種類 → 中文（盡量對到 data_processing.py 的 EXERCISE_MET）
-WORKOUT_NAME = {"Walking": "快走", "Running": "跑步", "Cycling": "騎腳踏車", "Swimming": "游泳",
-                "TraditionalStrengthTraining": "重訓", "FunctionalStrengthTraining": "重訓", "Yoga": "瑜伽",
-                "Badminton": "羽球", "Basketball": "籃球", "StairClimbing": "爬樓梯", "JumpRope": "跳繩",
-                "Hiking": "登山", "HighIntensityIntervalTraining": "HIIT", "Elliptical": "滑步機",
-                "Dance": "舞蹈", "TableTennis": "桌球"}
-
 
 # ---------- 單位換算 ----------
 def to_cm(v, unit):
@@ -37,11 +30,6 @@ def to_kg(v, unit):
 
 def to_kcal(v, unit):
     return v / 4.184 if unit == "kJ" else v   # kcal、Cal 都是大卡
-
-def age_from(birth, today=None):
-    today = today or date.today()
-    y, m, d = map(int, birth.split("-"))
-    return today.year - y - ((today.month, today.day) < (m, d))
 
 def split_by_day(start, end):
     """把一段時間按日期切開，回傳 [(日期, 佔比), ...]；同一天就是 [(日期, 1.0)]"""
@@ -88,33 +76,19 @@ def open_export(path):
 
 
 # ---------- 主要讀取 ----------
-def _workout(el):
-    """一筆運動紀錄 → {"type", "minutes", "kcal"}"""
-    kind = el.get("workoutActivityType", "").replace("HKWorkoutActivityType", "")
-    minutes = float(el.get("duration") or 0) * {"hr": 60, "s": 1 / 60}.get(el.get("durationUnit"), 1)
-    # 舊版 iOS 熱量寫在屬性，新版寫在 WorkoutStatistics 子元素
-    kcal = el.get("totalEnergyBurned")
-    kcal = to_kcal(float(kcal), el.get("totalEnergyBurnedUnit")) if kcal else 0
-    if not kcal:
-        for st in el.iter("WorkoutStatistics"):
-            if st.get("type") == ACTIVE and st.get("sum"):
-                kcal = to_kcal(float(st.get("sum")), st.get("unit"))
-    return {"type": WORKOUT_NAME.get(kind, kind), "minutes": round(minutes), "kcal": round(kcal)}
-
 def load_health(path, days=None):
     """讀健康 app 匯出檔，回傳 dict。days=只保留最近幾天（None=全部）"""
     since = (date.today() - timedelta(days=days)).isoformat() if days else "0000"
-    profile = {"birth": None, "age": None, "sex": None, "height": None, "weight": None}
+    profile = {"birth": None, "sex": None, "height": None, "weight": None}
     last_h = last_w = ""                         # 最新身高、體重的時間
-    weights, workouts = {}, []                   # weights：{日期: 當天最後一筆體重}
+    weights = {}                                 # {日期: 當天最後一筆體重}
     # 手機和手錶都會記步數、熱量，直接加會重複算：先按「日期 → 來源」分開加總，最後每天取最大的來源
     per_source = {t: defaultdict(lambda: defaultdict(float)) for t in DAILY}
 
     with open_export(path) as f:
         for _, el in ET.iterparse(f, events=("end",)):   # 檔案可能好幾百 MB，一筆一筆讀，讀完就清掉
             if el.tag == "Me":
-                if birth := el.get("HKCharacteristicTypeIdentifierDateOfBirth"):
-                    profile["birth"], profile["age"] = birth, age_from(birth)
+                profile["birth"] = el.get("HKCharacteristicTypeIdentifierDateOfBirth") or None
                 profile["sex"] = {"HKBiologicalSexMale": "男", "HKBiologicalSexFemale": "女"}.get(
                     el.get("HKCharacteristicTypeIdentifierBiologicalSex", ""))
             elif el.tag == "Record" and (t := el.get("type")) in WANTED:
@@ -141,15 +115,12 @@ def load_health(path, days=None):
                         if d >= since:
                             per_source[t][d][el.get("sourceName", "")] += val * share
                 el.clear()
-            elif el.tag == "Workout":
-                if (day := el.get("startDate", "")[:10]) >= since:
-                    workouts.append({"day": day, **_workout(el)})
+            elif el.tag == "Workout":                    # 運動紀錄目前用不到，跳過並清掉
                 el.clear()
 
     out = {"profile": profile, "weights": dict(sorted(weights.items()))}
     for t in (ACTIVE, STEPS, DIET, BASAL):
         out[DAILY[t]] = {d: round(max(srcs.values())) for d, srcs in sorted(per_source[t].items())}
-    out["workouts"] = sorted(workouts, key=lambda w: w["day"])
     return out
 
 
@@ -161,9 +132,8 @@ def rpad(s, n):
 
 def print_summary(data, show_days=7):
     p = data["profile"]
-    print(f"=== 基本資料 ===\n性別：{p['sex'] or '未設定'}\n年齡：{p['age'] if p['age'] is not None else '未設定'}"
-          + (f"（{p['birth']} 出生）" if p["birth"] else "")
-          + f"\n身高：{p['height'] or '沒有紀錄'} cm\n體重：{p['weight'] or '沒有紀錄'} kg")
+    print(f"=== 基本資料 ===\n性別：{p['sex'] or '未設定'}\n出生日期：{p['birth'] or '未設定'}"
+          f"\n身高：{p['height'] or '沒有紀錄'} cm\n體重：{p['weight'] or '沒有紀錄'} kg")
     missing = [k for k, v in (("出生日期", p["birth"]), ("性別", p["sex"]), ("身高", p["height"]), ("體重", p["weight"])) if not v]
     if missing:
         print(f"\n※ 健康 app 裡沒有設定：{'、'.join(missing)}\n"
@@ -186,10 +156,6 @@ def print_summary(data, show_days=7):
         if "活動熱量" in avg and "靜態熱量" in avg:
             print(f"手機估計的每日總消耗：約 {avg['靜態熱量'] + avg['活動熱量']:,.0f} 大卡（靜態 + 活動）")
 
-    if data["workouts"]:
-        print("\n=== 最近的運動 ===")
-        for w in data["workouts"][-5:]:
-            print(f"{w['day']}  {w['type']}  {w['minutes']} 分鐘  {w['kcal']} 大卡")
     if len(ws := list(data["weights"].items())) >= 2:
         print(f"\n體重變化：{ws[0][0]} {ws[0][1]} kg → {ws[-1][0]} {ws[-1][1]} kg（{ws[-1][1] - ws[0][1]:+.1f} kg）")
 
