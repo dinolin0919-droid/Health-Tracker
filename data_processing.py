@@ -162,10 +162,16 @@ def update_day(um, username, day, *, add_foods=None, add_exercises=None, set_mea
     for k, v in (add_exercises or {}).items():
         rec.exercises[k] = round(rec.exercises.get(k, 0) + float(v), 1)
     rec.meals.update(set_meals or {})
-    for k in remove or []:
-        rec.foods.pop(k, None)
-        rec.exercises.pop(k, None)
-        rec.meals.pop(k, None)
+    if remove:
+        had_food, had_ex = bool(rec.foods or rec.meals), bool(rec.exercises)
+        for k in remove:
+            rec.foods.pop(k, None)
+            rec.exercises.pop(k, None)
+            rec.meals.pop(k, None)
+        if had_food and not (rec.foods or rec.meals):   # 最後一項也刪掉了，熱量歸零
+            rec.intake_kcal = None
+        if had_ex and not rec.exercises:
+            rec.exercise_kcal = None
     rec = recalc(um, username, rec)
     return um.save_record(username, rec, merge=False)
 
